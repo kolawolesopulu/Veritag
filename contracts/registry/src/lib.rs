@@ -5,7 +5,7 @@ pub mod merkle;
 pub mod storage;
 pub mod types;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, xdr::ToXdr, Address, Bytes, BytesN, Env, String, Vec};
 
 use crate::events::{
     BatchCommitted, BatchFrozen, BatchRecalled, BatchTransferLimitUpdated, BatchUnfrozen,
@@ -15,13 +15,14 @@ use crate::events::{
     TransferOffered, UnitActivated, UnitFlagged, UnitRetired, UnitTransferred, WarrantyExtended,
 };
 use crate::types::{
-    Batch, BatchStatus, Brand, BrandAction, BrandActionProposal, BrandAdminConfig, Claim,
-    ClaimOutcome, Config, RecallInfo, RegistryError, ServiceCenter, TransferOffer, Unit,
-    UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
-    MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH, TRANSFER_COOLDOWN_SECONDS,
+    ActivationCommitment, Batch, BatchStatus, Brand, BrandAction, BrandActionProposal,
+    BrandAdminConfig, Claim, ClaimOutcome, Config, RecallInfo, RegistryError, ServiceCenter,
+    TransferOffer, Unit, UnitRetirement, UnitStatus, UnitView, VerifyResult, VerifyStatus,
+    DEFAULT_MAX_CLAIMS_PER_UNIT, MAX_WARRANTY_MONTHS, SECONDS_PER_MONTH, TRANSFER_COOLDOWN_SECONDS,
 };
 
 const MAX_DOMAIN_LEN: u32 = 253;
+pub const MIN_COMMIT_DELAY_LEDGERS: u32 = 2;
 
 #[contract]
 pub struct VeritagRegistry;
@@ -418,6 +419,7 @@ impl VeritagRegistry {
             created_at: env.ledger().timestamp(),
             recalled: false,
             frozen: false,
+            require_commit_reveal: false,
             expires_at,
             status: BatchStatus::Active,
         };
@@ -433,6 +435,23 @@ impl VeritagRegistry {
             metadata_cid,
         }
         .publish(&env);
+        Ok(())
+    }
+
+    /// Enables or disables commit-reveal activation for a production batch.
+    pub fn set_require_commit_reveal(
+        env: Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        require_commit_reveal: bool,
+    ) -> Result<(), RegistryError> {
+        let brand_record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        brand_record.admin.require_auth();
+        let mut batch =
+            storage::get_batch(&env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+        batch.require_commit_reveal = require_commit_reveal;
+        storage::set_batch(&env, &brand, &batch_id, &batch);
+        storage::extend_instance_ttl(&env);
         Ok(())
     }
 
@@ -464,6 +483,79 @@ impl VeritagRegistry {
     // Unit Lifecycle: Activation & Resale Transfers
     // -------------------------------------------------------------------------
 
+    /// Records a commitment to activate a unit after the minimum reveal delay.
+    pub fn commit_activation(
+        env: Env,
+        committer: Address,
+        commitment: BytesN<32>,
+    ) -> Result<(), RegistryError> {
+        committer.require_auth();
+        if storage::has_activation_commitment(&env, &commitment) {
+            return Err(RegistryError::CommitmentAlreadyExists);
+        }
+        let now = env.ledger().timestamp();
+        let record = ActivationCommitment {
+            committer,
+            commit_ledger: env.ledger().sequence(),
+            expires_at: now.saturating_add(storage::ACTIVATION_COMMITMENT_TTL_SECONDS),
+        };
+        storage::set_activation_commitment(&env, &commitment, &record);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Reveals a previously committed activation secret and activates the unit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reveal_activation(
+        env: Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        serial_hash: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        secret: Bytes,
+        salt: Bytes,
+        first_owner: Address,
+    ) -> Result<BytesN<32>, RegistryError> {
+        first_owner.require_auth();
+
+        let unit_id = merkle::compute_unit_id(&env, &brand, &batch_id, &serial_hash);
+        let mut commitment_payload = first_owner.clone().to_xdr(&env);
+        commitment_payload.extend_from_array(&unit_id.to_array());
+        commitment_payload.append(&secret);
+        commitment_payload.append(&salt);
+        let commitment = merkle::sha256_bytes(&env, &commitment_payload);
+
+        let record = storage::get_activation_commitment(&env, &commitment)
+            .ok_or(RegistryError::CommitmentNotFound)?;
+        if record.committer != first_owner {
+            return Err(RegistryError::CommitmentNotFound);
+        }
+        let reveal_ledger = record
+            .commit_ledger
+            .checked_add(MIN_COMMIT_DELAY_LEDGERS)
+            .ok_or(RegistryError::CommitRevealTooEarly)?;
+        if env.ledger().sequence() < reveal_ledger {
+            return Err(RegistryError::CommitRevealTooEarly);
+        }
+        if env.ledger().timestamp() > record.expires_at {
+            storage::remove_activation_commitment(&env, &commitment);
+            return Err(RegistryError::CommitmentExpired);
+        }
+
+        let activated_unit_id = Self::activate_internal(
+            &env,
+            brand,
+            batch_id,
+            serial_hash,
+            proof,
+            secret,
+            first_owner,
+            false,
+        )?;
+        storage::remove_activation_commitment(&env, &commitment);
+        Ok(activated_unit_id)
+    }
+
     /// Lazily activates a unit on first sale or claim by verifying its Merkle proof and secret.
     pub fn activate(
         env: Env,
@@ -476,14 +568,40 @@ impl VeritagRegistry {
     ) -> Result<BytesN<32>, RegistryError> {
         first_owner.require_auth();
 
-        let unit_id = merkle::compute_unit_id(&env, &brand, &batch_id, &serial_hash);
-        let existing_unit = storage::get_unit(&env, &unit_id);
+        Self::activate_internal(
+            &env,
+            brand,
+            batch_id,
+            serial_hash,
+            proof,
+            secret,
+            first_owner,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_internal(
+        env: &Env,
+        brand: Address,
+        batch_id: BytesN<32>,
+        serial_hash: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        secret: Bytes,
+        first_owner: Address,
+        enforce_commit_reveal: bool,
+    ) -> Result<BytesN<32>, RegistryError> {
+        let unit_id = merkle::compute_unit_id(env, &brand, &batch_id, &serial_hash);
+        let existing_unit = storage::get_unit(env, &unit_id);
         if let Some(unit) = &existing_unit {
             Self::ensure_unit_not_retired(unit)?;
         }
 
         let batch =
-            storage::get_batch(&env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+            storage::get_batch(env, &brand, &batch_id).ok_or(RegistryError::BatchNotFound)?;
+        if enforce_commit_reveal && batch.require_commit_reveal {
+            return Err(RegistryError::CommitRevealRequired);
+        }
         if batch.recalled {
             return Err(RegistryError::BatchRecalled);
         }
@@ -499,13 +617,13 @@ impl VeritagRegistry {
                 unit_id,
                 caller: first_owner,
             }
-            .publish(&env);
+            .publish(env);
             return Err(RegistryError::UnitAlreadyActivated);
         }
 
-        let secret_hash = merkle::sha256_bytes(&env, &secret);
-        let leaf = merkle::compute_leaf(&env, &serial_hash, &secret_hash);
-        if !merkle::verify_proof(&env, &batch.merkle_root, &leaf, &proof) {
+        let secret_hash = merkle::sha256_bytes(env, &secret);
+        let leaf = merkle::compute_leaf(env, &serial_hash, &secret_hash);
+        if !merkle::verify_proof(env, &batch.merkle_root, &leaf, &proof) {
             return Err(RegistryError::InvalidProof);
         }
 
@@ -527,13 +645,13 @@ impl VeritagRegistry {
             duplicate_attempts: 0,
         };
 
-        storage::set_unit(&env, &unit_id, &unit);
+        storage::set_unit(env, &unit_id, &unit);
         storage::extend_batch_ttl(
-            &env,
+            env,
             &storage::DataKey::Batch(brand.clone(), batch_id.clone()),
             batch.warranty_months,
         );
-        storage::extend_instance_ttl(&env);
+        storage::extend_instance_ttl(env);
 
         UnitActivated {
             unit_id: unit_id.clone(),
@@ -542,7 +660,7 @@ impl VeritagRegistry {
             owner: first_owner,
             warranty_expiry,
         }
-        .publish(&env);
+        .publish(env);
 
         Ok(unit_id)
     }

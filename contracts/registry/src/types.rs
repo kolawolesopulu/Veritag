@@ -45,6 +45,11 @@ pub enum RegistryError {
     WarrantyLimitReached = 26,
     TransferLimitReached = 27,
     TransferCooldownActive = 28,
+    CommitRevealRequired = 29,
+    CommitmentNotFound = 30,
+    CommitRevealTooEarly = 31,
+    CommitmentExpired = 32,
+    CommitmentAlreadyExists = 33,
 }
 
 #[contracttype]
@@ -120,8 +125,17 @@ pub struct Batch {
     pub created_at: u64,
     pub recalled: bool,
     pub frozen: bool,
+    pub require_commit_reveal: bool,
     pub expires_at: Option<u64>,
     pub status: BatchStatus,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivationCommitment {
+    pub committer: Address,
+    pub commit_ledger: u32,
+    pub expires_at: u64,
 }
 
 #[contracttype]
