@@ -9,6 +9,8 @@ use soroban_sdk::{
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
+pub const MAX_CREDENTIAL_ID_LEN: u32 = 1024;
+pub const MAX_PASSKEYS: u32 = 16;
 
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -25,6 +27,9 @@ pub enum AccountError {
     CannotRemoveLastAuthMethod = 6,
     InvalidPublicKey = 7,
     NonceExhausted = 8,
+    InvalidCredentialId = 9,
+    CredentialAlreadyExists = 10,
+    MaxPasskeysReached = 11,
 }
 
 #[contracttype]
@@ -51,6 +56,13 @@ pub enum DataKey {
     PasskeyCount,
     RecoverySigner,
     Nonce,
+}
+
+fn validate_credential_id(credential_id: &Bytes) -> Result<(), AccountError> {
+    if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID_LEN {
+        return Err(AccountError::InvalidCredentialId);
+    }
+    Ok(())
 }
 
 /// Encodes a 32-byte array into a 43-byte unpadded RFC 4648 base64url string.
@@ -150,9 +162,10 @@ impl PasskeyAccountContract {
         credential_id: Bytes,
         public_key: BytesN<65>,
         recovery: Option<Address>,
-    ) {
+    ) -> Result<(), AccountError> {
+        validate_credential_id(&credential_id)?;
         if public_key.get(0) != Some(0x04) {
-            panic!("invalid uncompressed SEC1 public key prefix");
+            return Err(AccountError::InvalidPublicKey);
         }
         env.storage()
             .instance()
@@ -165,6 +178,7 @@ impl PasskeyAccountContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
     }
 
     pub fn add_passkey(
@@ -173,22 +187,29 @@ impl PasskeyAccountContract {
         public_key: BytesN<65>,
     ) -> Result<(), AccountError> {
         env.current_contract_address().require_auth();
+        validate_credential_id(&credential_id)?;
         if public_key.get(0) != Some(0x04) {
             return Err(AccountError::InvalidPublicKey);
         }
         let key = DataKey::Passkey(credential_id);
-        let is_new = !env.storage().instance().has(&key);
-        env.storage().instance().set(&key, &public_key);
-        if is_new {
-            let count: u32 = env
-                .storage()
-                .instance()
-                .get(&DataKey::PasskeyCount)
-                .unwrap_or(0);
-            env.storage()
-                .instance()
-                .set(&DataKey::PasskeyCount, &(count + 1));
+        if env.storage().instance().has(&key) {
+            return Err(AccountError::CredentialAlreadyExists);
         }
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PasskeyCount)
+            .unwrap_or(0);
+        let next_count = count
+            .checked_add(1)
+            .ok_or(AccountError::MaxPasskeysReached)?;
+        if next_count > MAX_PASSKEYS {
+            return Err(AccountError::MaxPasskeysReached);
+        }
+        env.storage().instance().set(&key, &public_key);
+        env.storage()
+            .instance()
+            .set(&DataKey::PasskeyCount, &next_count);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);

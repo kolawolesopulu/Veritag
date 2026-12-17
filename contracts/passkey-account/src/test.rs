@@ -181,6 +181,98 @@ fn test_passkey_rotation_and_recovery_guards() {
     });
 }
 
+#[test]
+fn test_passkey_credential_id_validation_and_duplicates() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_sk1, pk1) = generate_p256_keypair(&env, 50);
+    let (_sk2, pk2) = generate_p256_keypair(&env, 51);
+    let cred_id = Bytes::from_slice(&env, b"cred-valid");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (cred_id.clone(), pk1.clone(), Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+
+    let empty = Bytes::new(&env);
+    let oversized = Bytes::from_slice(
+        &env,
+        &std::vec![0x41u8; (MAX_CREDENTIAL_ID_LEN + 1) as usize],
+    );
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            PasskeyAccountContract::__constructor(
+                env.clone(),
+                empty.clone(),
+                pk1.clone(),
+                Option::<Address>::None
+            ),
+            Err(AccountError::InvalidCredentialId)
+        );
+        assert_eq!(
+            PasskeyAccountContract::__constructor(
+                env.clone(),
+                oversized.clone(),
+                pk1.clone(),
+                Option::<Address>::None
+            ),
+            Err(AccountError::InvalidCredentialId)
+        );
+    });
+
+    assert_eq!(
+        client.try_add_passkey(&empty, &pk2),
+        Err(Ok(AccountError::InvalidCredentialId))
+    );
+    assert_eq!(
+        client.try_add_passkey(&oversized, &pk2),
+        Err(Ok(AccountError::InvalidCredentialId))
+    );
+    assert_eq!(
+        client.try_add_passkey(&cred_id, &pk2),
+        Err(Ok(AccountError::CredentialAlreadyExists))
+    );
+    assert_eq!(client.get_passkey(&cred_id), Some(pk1));
+    assert_eq!(client.get_passkey_count(), 1);
+
+    let max_id = Bytes::from_slice(&env, &std::vec![0x42u8; MAX_CREDENTIAL_ID_LEN as usize]);
+    client.add_passkey(&max_id, &pk2);
+    assert_eq!(client.get_passkey_count(), 2);
+}
+
+#[test]
+fn test_max_passkeys_enforced_and_slots_reclaimable() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_sk, pk) = generate_p256_keypair(&env, 52);
+    let initial_id = Bytes::from_slice(&env, b"cred-0");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (initial_id.clone(), pk.clone(), Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+
+    for index in 1..MAX_PASSKEYS {
+        let id = Bytes::from_slice(&env, std::format!("cred-{index}").as_bytes());
+        client.add_passkey(&id, &pk);
+    }
+    assert_eq!(client.get_passkey_count(), MAX_PASSKEYS);
+
+    let overflow_id = Bytes::from_slice(&env, b"cred-overflow");
+    assert_eq!(
+        client.try_add_passkey(&overflow_id, &pk),
+        Err(Ok(AccountError::MaxPasskeysReached))
+    );
+    assert_eq!(client.get_passkey(&overflow_id), None);
+    assert_eq!(client.get_passkey_count(), MAX_PASSKEYS);
+
+    client.remove_passkey(&initial_id);
+    assert_eq!(client.get_passkey_count(), MAX_PASSKEYS - 1);
+    client.add_passkey(&overflow_id, &pk);
+    assert_eq!(client.get_passkey_count(), MAX_PASSKEYS);
+    assert_eq!(client.get_passkey(&overflow_id), Some(pk));
+}
+
 // Construct the client challenge independently from the contract implementation.
 fn nonce_challenge(payload: &Hash<32>, nonce: u64) -> [u8; 32] {
     let mut digest = Sha256::new();
