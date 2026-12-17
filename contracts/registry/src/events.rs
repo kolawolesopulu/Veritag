@@ -41,6 +41,22 @@ pub struct BrandVerified {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandVerificationRevoked {
+    #[topic]
+    pub brand: Address,
+    pub reason_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandDomainUpdated {
+    #[topic]
+    pub brand: Address,
+    pub domain: String,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCenterRegistered {
     #[topic]
     pub brand: Address,

@@ -13,8 +13,8 @@ use crate::{
     merkle::{compute_leaf, hash_pair, sha256_bytes, MAX_PROOF_DEPTH},
     storage::DataKey,
     types::{
-        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus,
-        DEFAULT_MAX_CLAIMS_PER_UNIT, SECONDS_PER_MONTH,
+        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
+        SECONDS_PER_MONTH,
     },
     VeritagRegistry, VeritagRegistryClient,
 };
@@ -220,6 +220,184 @@ fn test_brand_registration_verification_and_key_rotation() {
     f.client
         .commit_batch(&f.brand, &batch_id, &root, &24, &meta, &100, &None, &None);
     assert!(f.client.get_batch(&f.brand, &batch_id).is_some());
+}
+
+#[test]
+fn test_brand_verification_revocation_and_domain_update() {
+    use crate::events::{BrandDomainUpdated, BrandVerificationRevoked};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+
+    let batch_id = f.hash_str("BATCH-DOMAIN-UPDATE");
+    let meta_hash = f.hash_str("META-DOMAIN-UPDATE");
+    let (merkle_root, units) = f.build_sample_batch(1);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &merkle_root,
+        &12,
+        &meta_hash,
+        &1,
+        &None,
+        &None,
+    );
+    let unit_id = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+
+    let empty = String::from_str(&f.env, "");
+    assert_eq!(
+        f.client.try_update_brand_domain(&f.brand, &empty),
+        Err(Ok(RegistryError::InvalidInput))
+    );
+    let oversized = "a".repeat(crate::MAX_DOMAIN_LEN as usize + 1);
+    let oversized_domain = String::from_str(&f.env, &oversized);
+    assert_eq!(
+        f.client
+            .try_update_brand_domain(&f.brand, &oversized_domain),
+        Err(Ok(RegistryError::InvalidInput))
+    );
+
+    let new_domain = String::from_str(&f.env, "updated-brand.example");
+    f.env.mock_auths(&[MockAuth {
+        address: &f.bob,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "update_brand_domain",
+            args: (f.brand.clone(), new_domain.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(f
+        .client
+        .try_update_brand_domain(&f.brand, &new_domain)
+        .is_err());
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.brand,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "update_brand_domain",
+            args: (f.brand.clone(), new_domain.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    f.client.update_brand_domain(&f.brand, &new_domain);
+
+    let record = f.client.get_brand(&f.brand).unwrap();
+    assert_eq!(record.domain, new_domain);
+    assert!(!record.verified);
+    assert_eq!(
+        f.env.events().all(),
+        [BrandDomainUpdated {
+            brand: f.brand.clone(),
+            domain: new_domain.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    let next_batch = f.hash_str("BATCH-AFTER-DOMAIN-UPDATE");
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &next_batch,
+            &merkle_root,
+            &12,
+            &meta_hash,
+            &1,
+            &None,
+            &None
+        ),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(
+        f.client
+            .try_register_service_center(&f.brand, &f.service_center),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().owner, f.alice);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::AuthenticActive);
+    assert!(!verification.brand_verified);
+
+    f.env.mock_all_auths();
+    f.client.verify_brand(&f.brand);
+
+    let reason_hash = f.hash_str("REVOKED-DOMAIN");
+    f.env.mock_auths(&[MockAuth {
+        address: &f.brand,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "revoke_brand_verification",
+            args: (f.brand.clone(), reason_hash.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(f
+        .client
+        .try_revoke_brand_verification(&f.brand, &reason_hash)
+        .is_err());
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.admin,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "revoke_brand_verification",
+            args: (f.brand.clone(), reason_hash.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    f.client.revoke_brand_verification(&f.brand, &reason_hash);
+    assert!(!f.client.get_brand(&f.brand).unwrap().verified);
+    assert_eq!(
+        f.env.events().all(),
+        [BrandVerificationRevoked {
+            brand: f.brand.clone(),
+            reason_hash: reason_hash.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &next_batch,
+            &merkle_root,
+            &12,
+            &meta_hash,
+            &1,
+            &None,
+            &None
+        ),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(
+        f.client
+            .try_register_service_center(&f.brand, &f.service_center),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().owner, f.alice);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::AuthenticActive);
+    assert!(!verification.brand_verified);
+
+    f.env.mock_all_auths();
+    let notice_hash = f.hash_str("RECALL-NOTICE");
+    f.client.recall_batch(&f.brand, &batch_id, &1, &notice_hash);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::Recalled);
+    assert!(!verification.brand_verified);
 }
 
 #[test]

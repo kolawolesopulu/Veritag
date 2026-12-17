@@ -9,10 +9,10 @@ use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String, V
 
 use crate::events::{
     BatchCommitted, BatchFrozen, BatchRecalled, BatchTransferLimitUpdated, BatchUnfrozen,
-    BrandActionExecuted, BrandActionProposed, BrandRegistered, BrandVerified, ClaimFiled,
-    ClaimResolved, DuplicateAttempt, ServiceCenterRegistered, ServiceCenterRevoked,
-    ServiceCenterTierUpdated, TransferCancelled, TransferOffered, UnitActivated, UnitFlagged,
-    UnitRetired, UnitTransferred, WarrantyExtended,
+    BrandActionExecuted, BrandActionProposed, BrandDomainUpdated, BrandRegistered,
+    BrandVerificationRevoked, BrandVerified, ClaimFiled, ClaimResolved, DuplicateAttempt,
+    ServiceCenterRegistered, ServiceCenterRevoked, ServiceCenterTierUpdated, TransferCancelled,
+    TransferOffered, UnitActivated, UnitFlagged, UnitRetired, UnitTransferred, WarrantyExtended,
 };
 use crate::types::{
     Batch, BatchStatus, Brand, BrandAction, BrandActionProposal, BrandAdminConfig, Claim,
@@ -116,6 +116,49 @@ impl VeritagRegistry {
         storage::extend_instance_ttl(&env);
 
         BrandVerified { brand }.publish(&env);
+        Ok(())
+    }
+
+    /// Revokes a brand's verification status after a domain or compliance issue.
+    pub fn revoke_brand_verification(
+        env: Env,
+        brand: Address,
+        reason_hash: BytesN<32>,
+    ) -> Result<(), RegistryError> {
+        let config = storage::get_config(&env).ok_or(RegistryError::NotInitialized)?;
+        config.admin.require_auth();
+
+        let mut record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        record.verified = false;
+        storage::set_brand(&env, &brand, &record);
+        storage::extend_instance_ttl(&env);
+
+        BrandVerificationRevoked { brand, reason_hash }.publish(&env);
+        Ok(())
+    }
+
+    /// Updates a brand's domain and requires re-verification before privileged actions.
+    pub fn update_brand_domain(
+        env: Env,
+        brand: Address,
+        new_domain: String,
+    ) -> Result<(), RegistryError> {
+        if new_domain.is_empty() || new_domain.len() > MAX_DOMAIN_LEN {
+            return Err(RegistryError::InvalidInput);
+        }
+        let mut record = storage::get_brand(&env, &brand).ok_or(RegistryError::BrandNotFound)?;
+        record.admin.require_auth();
+
+        record.domain = new_domain.clone();
+        record.verified = false;
+        storage::set_brand(&env, &brand, &record);
+        storage::extend_instance_ttl(&env);
+
+        BrandDomainUpdated {
+            brand,
+            domain: new_domain,
+        }
+        .publish(&env);
         Ok(())
     }
 
