@@ -24,19 +24,73 @@ fn sign_webauthn_challenge(
     challenge: &[u8; 32],
     flags: u8,
 ) -> WebAuthnCredential {
+    sign_webauthn_challenge_with_sign_count(env, signing_key, credential_id, challenge, flags, 0)
+}
+
+fn sign_webauthn_challenge_with_sign_count(
+    env: &Env,
+    signing_key: &SigningKey,
+    credential_id: &Bytes,
+    challenge: &[u8; 32],
+    flags: u8,
+    sign_count: u32,
+) -> WebAuthnCredential {
+    sign_webauthn_assertion(
+        env,
+        signing_key,
+        credential_id,
+        challenge,
+        flags,
+        sign_count,
+        "veritag.stellar.org",
+        "webauthn.get",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_webauthn_assertion(
+    env: &Env,
+    signing_key: &SigningKey,
+    credential_id: &Bytes,
+    challenge: &[u8; 32],
+    flags: u8,
+    sign_count: u32,
+    rp_id: &str,
+    client_type: &str,
+) -> WebAuthnCredential {
     let b64_challenge = encode_base64url_32(challenge);
     let challenge_str = core::str::from_utf8(&b64_challenge).unwrap();
     let client_json_str = std::format!(
-        r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://veritag.stellar.org","crossOrigin":false}}"#,
+        r#"{{"type":"{}","challenge":"{}","origin":"https://veritag.stellar.org","crossOrigin":false}}"#,
+        client_type,
         challenge_str
     );
+    sign_webauthn_client_json(
+        env,
+        signing_key,
+        credential_id,
+        &client_json_str,
+        flags,
+        sign_count,
+        rp_id,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn sign_webauthn_client_json(
+    env: &Env,
+    signing_key: &SigningKey,
+    credential_id: &Bytes,
+    client_json_str: &str,
+    flags: u8,
+    sign_count: u32,
+    rp_id: &str,
+) -> WebAuthnCredential {
     let mut auth_data = [0u8; 37];
-    // rpIdHash = SHA256("veritag.stellar.org")
-    let rp_hash = Sha256::digest(b"veritag.stellar.org");
+    let rp_hash = Sha256::digest(rp_id.as_bytes());
     auth_data[..32].copy_from_slice(&rp_hash);
     auth_data[32] = flags;
-    auth_data[33..37].copy_from_slice(&1u32.to_be_bytes());
+    auth_data[33..37].copy_from_slice(&sign_count.to_be_bytes());
 
     let client_data_hash = Sha256::digest(client_json_str.as_bytes());
     let mut signed_bytes = std::vec::Vec::with_capacity(69);
@@ -134,6 +188,277 @@ fn test_webauthn_check_auth_success_and_rejections() {
         );
         assert_eq!(res, Err(AccountError::UnknownCredential));
     });
+}
+
+#[test]
+fn test_webauthn_client_data_type_validation() {
+    let env = Env::default();
+    let (key, public_key) = generate_p256_keypair(&env, 60);
+    let credential_id = Bytes::from_slice(&env, b"cred-type-check");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    let payload = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"type-payload"));
+    let challenge = nonce_challenge(&payload, 0);
+
+    let wrong_type = sign_webauthn_assertion(
+        &env,
+        &key,
+        &credential_id,
+        &challenge,
+        0x05,
+        0,
+        "veritag.stellar.org",
+        "webauthn.create",
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, wrong_type),
+        Err(Ok(AccountError::InvalidClientDataType))
+    );
+    assert_eq!(client.get_nonce(), 0);
+
+    let challenge_b64 = encode_base64url_32(&challenge);
+    let missing_type_json = std::format!(
+        r#"{{"challenge":"{}","origin":"https://veritag.stellar.org"}}"#,
+        core::str::from_utf8(&challenge_b64).unwrap()
+    );
+    let missing_type = sign_webauthn_client_json(
+        &env,
+        &key,
+        &credential_id,
+        &missing_type_json,
+        0x05,
+        0,
+        "veritag.stellar.org",
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, missing_type),
+        Err(Ok(AccountError::InvalidClientDataType))
+    );
+    assert_eq!(client.get_nonce(), 0);
+
+    let valid = sign_webauthn_challenge(&env, &key, &credential_id, &challenge, 0x05);
+    assert_eq!(check_webauthn(&env, &contract_id, &payload, valid), Ok(()));
+    assert_eq!(client.get_nonce(), 1);
+}
+
+#[test]
+fn test_webauthn_rp_id_hash_validation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (key, public_key) = generate_p256_keypair(&env, 61);
+    let credential_id = Bytes::from_slice(&env, b"cred-rp-check");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+
+    let rp_hash = Sha256::digest(b"veritag.stellar.org");
+    let mut rp_hash_bytes = [0u8; 32];
+    rp_hash_bytes.copy_from_slice(&rp_hash);
+    let configured_hash = BytesN::from_array(&env, &rp_hash_bytes);
+    client.set_rp_id_hash(&Some(configured_hash.clone()));
+    assert_eq!(client.get_rp_id_hash(), Some(configured_hash));
+
+    let payload = env.crypto().sha256(&Bytes::from_slice(&env, b"rp-payload"));
+    let challenge0 = nonce_challenge(&payload, 0);
+    let wrong_rp = sign_webauthn_assertion(
+        &env,
+        &key,
+        &credential_id,
+        &challenge0,
+        0x05,
+        0,
+        "evil.example",
+        "webauthn.get",
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, wrong_rp),
+        Err(Ok(AccountError::InvalidRpIdHash))
+    );
+    assert_eq!(client.get_nonce(), 0);
+
+    let valid = sign_webauthn_challenge(&env, &key, &credential_id, &challenge0, 0x05);
+    assert_eq!(check_webauthn(&env, &contract_id, &payload, valid), Ok(()));
+    assert_eq!(client.get_nonce(), 1);
+
+    client.set_rp_id_hash(&None);
+    assert_eq!(client.get_rp_id_hash(), None);
+    let challenge1 = nonce_challenge(&payload, 1);
+    let unconfigured_rp = sign_webauthn_assertion(
+        &env,
+        &key,
+        &credential_id,
+        &challenge1,
+        0x05,
+        0,
+        "other.example",
+        "webauthn.get",
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, unconfigured_rp),
+        Ok(())
+    );
+    assert_eq!(client.get_nonce(), 2);
+}
+
+#[test]
+fn test_webauthn_sign_count_monotonicity() {
+    let env = Env::default();
+    let (key, public_key) = generate_p256_keypair(&env, 62);
+    let credential_id = Bytes::from_slice(&env, b"cred-sign-count");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    let payload = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"sign-count-payload"));
+
+    let initial = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 0),
+        0x05,
+        0,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, initial),
+        Ok(())
+    );
+    assert_eq!(client.get_nonce(), 1);
+    assert_eq!(client.get_sign_count(&credential_id), 0);
+
+    let first = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 1),
+        0x05,
+        1,
+    );
+    assert_eq!(check_webauthn(&env, &contract_id, &payload, first), Ok(()));
+    assert_eq!(client.get_nonce(), 2);
+    assert_eq!(client.get_sign_count(&credential_id), 1);
+
+    let duplicate = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 2),
+        0x05,
+        1,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, duplicate),
+        Err(Ok(AccountError::SignCountNotIncreasing))
+    );
+    assert_eq!(client.get_nonce(), 2);
+    assert_eq!(client.get_sign_count(&credential_id), 1);
+
+    let rollback = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 2),
+        0x05,
+        0,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, rollback),
+        Err(Ok(AccountError::SignCountNotIncreasing))
+    );
+    assert_eq!(client.get_nonce(), 2);
+    assert_eq!(client.get_sign_count(&credential_id), 1);
+
+    let second = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 2),
+        0x05,
+        2,
+    );
+    assert_eq!(check_webauthn(&env, &contract_id, &payload, second), Ok(()));
+    assert_eq!(client.get_nonce(), 3);
+    assert_eq!(client.get_sign_count(&credential_id), 2);
+
+    let (wrong_key, _) = generate_p256_keypair(&env, 63);
+    let bad_signature = sign_webauthn_challenge_with_sign_count(
+        &env,
+        &wrong_key,
+        &credential_id,
+        &nonce_challenge(&payload, 3),
+        0x05,
+        9,
+    );
+    assert!(check_webauthn(&env, &contract_id, &payload, bad_signature).is_err());
+    assert_eq!(client.get_nonce(), 3);
+    assert_eq!(client.get_sign_count(&credential_id), 2);
+}
+
+#[test]
+fn test_webauthn_uv_policy() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (key, public_key) = generate_p256_keypair(&env, 64);
+    let credential_id = Bytes::from_slice(&env, b"cred-uv-policy");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    assert!(!client.get_require_uv());
+    client.set_require_uv(&true);
+    assert!(client.get_require_uv());
+
+    let payload = env.crypto().sha256(&Bytes::from_slice(&env, b"uv-payload"));
+    let no_uv = sign_webauthn_challenge(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 0),
+        0x01,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, no_uv),
+        Err(Ok(AccountError::UserNotVerified))
+    );
+    assert_eq!(client.get_nonce(), 0);
+
+    let with_uv = sign_webauthn_challenge(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 0),
+        0x05,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, with_uv),
+        Ok(())
+    );
+    assert_eq!(client.get_nonce(), 1);
+
+    client.set_require_uv(&false);
+    let no_uv_allowed = sign_webauthn_challenge(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 1),
+        0x01,
+    );
+    assert_eq!(
+        check_webauthn(&env, &contract_id, &payload, no_uv_allowed),
+        Ok(())
+    );
+    assert_eq!(client.get_nonce(), 2);
 }
 
 #[test]
