@@ -3,7 +3,8 @@ extern crate std;
 use soroban_sdk::{
     events::Event,
     testutils::{
-        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
+        storage::{Persistent as _, Temporary as _},
+        Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
     xdr::ToXdr,
     Address, Bytes, BytesN, Env, IntoVal, String, Vec,
@@ -1856,4 +1857,624 @@ fn test_freeze_preserves_unit_retirement_guard() {
         f.client.try_file_claim(&unit_id, &f.service_center),
         Err(Ok(RegistryError::UnitRetired))
     );
+}
+
+#[test]
+fn test_merkle_batch_commit_bounds() {
+    use crate::types::MAX_WARRANTY_MONTHS;
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let (root, _) = f.build_sample_batch(1);
+    let meta = f.hash_str("META");
+
+    let zero_months_batch = f.hash_str("BATCH-WARRANTY-ZERO");
+    f.client.commit_batch(
+        &f.brand,
+        &zero_months_batch,
+        &root,
+        &0,
+        &meta,
+        &1,
+        &None,
+        &None,
+    );
+    assert_eq!(
+        f.client
+            .get_batch(&f.brand, &zero_months_batch)
+            .unwrap()
+            .warranty_months,
+        0
+    );
+
+    let max_months_batch = f.hash_str("BATCH-WARRANTY-MAX");
+    f.client.commit_batch(
+        &f.brand,
+        &max_months_batch,
+        &root,
+        &MAX_WARRANTY_MONTHS,
+        &meta,
+        &1,
+        &None,
+        &None,
+    );
+    assert_eq!(
+        f.client
+            .get_batch(&f.brand, &max_months_batch)
+            .unwrap()
+            .warranty_months,
+        MAX_WARRANTY_MONTHS
+    );
+
+    let over_limit_batch = f.hash_str("BATCH-WARRANTY-OVER");
+    let u32_max_batch = f.hash_str("BATCH-WARRANTY-U32MAX");
+    for (batch_id, months) in [
+        (&over_limit_batch, MAX_WARRANTY_MONTHS + 1),
+        (&u32_max_batch, u32::MAX),
+    ] {
+        assert_eq!(
+            f.client
+                .try_commit_batch(&f.brand, batch_id, &root, &months, &meta, &1, &None, &None,),
+            Err(Ok(RegistryError::InvalidInput))
+        );
+        assert!(f.client.get_batch(&f.brand, batch_id).is_none());
+    }
+
+    let zero_root_batch = f.hash_str("BATCH-ZERO-ROOT");
+    let zero_root = BytesN::from_array(&f.env, &[0u8; 32]);
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &zero_root_batch,
+            &zero_root,
+            &12,
+            &meta,
+            &1,
+            &None,
+            &None,
+        ),
+        Err(Ok(RegistryError::InvalidInput))
+    );
+    assert!(f.client.get_batch(&f.brand, &zero_root_batch).is_none());
+}
+
+#[test]
+fn test_transfer_count_increments_and_respects_batch_caps() {
+    use crate::{events::UnitTransferred, types::TRANSFER_COOLDOWN_SECONDS};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("BATCH-TRANSFER-CAPS");
+    let (root, units) = f.build_sample_batch(1);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &root,
+        &24,
+        &f.hash_str("META"),
+        &1,
+        &None,
+        &None,
+    );
+    let unit_id = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+
+    let code1 = Bytes::from_slice(&f.env, b"TRANSFER-CODE-ONE");
+    let code_hash1 = sha256_bytes(&f.env, &code1);
+    let now = f.env.ledger().timestamp();
+
+    f.client.set_max_transfers(&f.brand, &batch_id, &Some(0));
+    assert_eq!(
+        f.client
+            .try_create_transfer_offer(&unit_id, &code_hash1, &(now + 3600)),
+        Err(Ok(RegistryError::TransferLimitReached))
+    );
+
+    f.client.set_max_transfers(&f.brand, &batch_id, &None);
+    f.client
+        .create_transfer_offer(&unit_id, &code_hash1, &(now + 3600));
+    f.client.set_max_transfers(&f.brand, &batch_id, &Some(0));
+    assert_eq!(
+        f.client.try_redeem_transfer(&unit_id, &code1, &f.bob),
+        Err(Ok(RegistryError::TransferLimitReached))
+    );
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().owner, f.alice);
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().transfer_count, 0);
+
+    f.client.set_max_transfers(&f.brand, &batch_id, &Some(1));
+    f.client.redeem_transfer(&unit_id, &code1, &f.bob);
+    let after_first = f.client.get_unit(&unit_id).unwrap();
+    assert_eq!(after_first.owner, f.bob);
+    assert_eq!(after_first.transfer_count, 1);
+    assert_eq!(
+        f.env.events().all(),
+        [UnitTransferred {
+            unit_id: unit_id.clone(),
+            from: f.alice.clone(),
+            to: f.bob.clone(),
+            transfer_count: 1,
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    let code2 = Bytes::from_slice(&f.env, b"TRANSFER-CODE-TWO");
+    let code_hash2 = sha256_bytes(&f.env, &code2);
+    let now2 = f.env.ledger().timestamp();
+    assert_eq!(
+        f.client
+            .try_create_transfer_offer(&unit_id, &code_hash2, &(now2 + 3600)),
+        Err(Ok(RegistryError::TransferLimitReached))
+    );
+
+    f.client.set_max_transfers(&f.brand, &batch_id, &Some(2));
+    f.env
+        .ledger()
+        .with_mut(|li| li.timestamp += TRANSFER_COOLDOWN_SECONDS + 1);
+    let now3 = f.env.ledger().timestamp();
+    f.client
+        .create_transfer_offer(&unit_id, &code_hash2, &(now3 + 3600));
+    f.client.redeem_transfer(&unit_id, &code2, &f.alice);
+    let after_second = f.client.get_unit(&unit_id).unwrap();
+    assert_eq!(after_second.owner, f.alice);
+    assert_eq!(after_second.transfer_count, 2);
+    assert_eq!(
+        f.env.events().all(),
+        [UnitTransferred {
+            unit_id: unit_id.clone(),
+            from: f.bob.clone(),
+            to: f.alice.clone(),
+            transfer_count: 2,
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    let now4 = f.env.ledger().timestamp();
+    assert_eq!(
+        f.client
+            .try_create_transfer_offer(&unit_id, &code_hash1, &(now4 + 3600)),
+        Err(Ok(RegistryError::TransferLimitReached))
+    );
+
+    f.client.set_max_transfers(&f.brand, &batch_id, &None);
+    f.env
+        .ledger()
+        .with_mut(|li| li.timestamp += TRANSFER_COOLDOWN_SECONDS + 1);
+    let now5 = f.env.ledger().timestamp();
+    f.client
+        .create_transfer_offer(&unit_id, &code_hash1, &(now5 + 3600));
+    f.client.set_max_transfers(&f.brand, &batch_id, &Some(2));
+    assert_eq!(
+        f.client.try_redeem_transfer(&unit_id, &code1, &f.bob),
+        Err(Ok(RegistryError::TransferLimitReached))
+    );
+}
+
+#[test]
+fn test_batch_max_claims_override_and_fallback() {
+    use crate::events::BatchClaimLimitUpdated;
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    f.client.set_max_claims_per_unit(&2);
+
+    let (root, units) = f.build_sample_batch(1);
+    let meta = f.hash_str("META");
+
+    let lower_batch = f.hash_str("BATCH-CLAIMS-LOWER");
+    f.client
+        .commit_batch(&f.brand, &lower_batch, &root, &12, &meta, &1, &None, &None);
+    let lower_unit = f.client.activate(
+        &f.brand,
+        &lower_batch,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    f.client
+        .set_batch_max_claims(&f.brand, &lower_batch, &Some(1));
+    assert_eq!(
+        f.env.events().all(),
+        [BatchClaimLimitUpdated {
+            brand: f.brand.clone(),
+            batch_id: lower_batch.clone(),
+            max_claims: Some(1),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert_eq!(
+        f.client
+            .get_batch(&f.brand, &lower_batch)
+            .unwrap()
+            .max_claims,
+        Some(1)
+    );
+    assert_eq!(f.client.file_claim(&lower_unit, &f.service_center), 1);
+    assert_eq!(
+        f.client.try_file_claim(&lower_unit, &f.service_center),
+        Err(Ok(RegistryError::ClaimLimitReached))
+    );
+
+    let higher_batch = f.hash_str("BATCH-CLAIMS-HIGHER");
+    f.client
+        .commit_batch(&f.brand, &higher_batch, &root, &12, &meta, &1, &None, &None);
+    let higher_unit = f.client.activate(
+        &f.brand,
+        &higher_batch,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    f.client
+        .set_batch_max_claims(&f.brand, &higher_batch, &Some(3));
+    assert_eq!(f.client.file_claim(&higher_unit, &f.service_center), 1);
+    assert_eq!(f.client.file_claim(&higher_unit, &f.service_center), 2);
+    assert_eq!(f.client.file_claim(&higher_unit, &f.service_center), 3);
+    assert_eq!(
+        f.client.try_file_claim(&higher_unit, &f.service_center),
+        Err(Ok(RegistryError::ClaimLimitReached))
+    );
+
+    let fallback_batch = f.hash_str("BATCH-CLAIMS-FALLBACK");
+    f.client.commit_batch(
+        &f.brand,
+        &fallback_batch,
+        &root,
+        &12,
+        &meta,
+        &1,
+        &None,
+        &None,
+    );
+    let fallback_unit = f.client.activate(
+        &f.brand,
+        &fallback_batch,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    f.client
+        .set_batch_max_claims(&f.brand, &fallback_batch, &Some(0));
+    assert_eq!(
+        f.client.try_file_claim(&fallback_unit, &f.service_center),
+        Err(Ok(RegistryError::ClaimLimitReached))
+    );
+    f.client
+        .set_batch_max_claims(&f.brand, &fallback_batch, &None);
+    assert_eq!(
+        f.client
+            .get_batch(&f.brand, &fallback_batch)
+            .unwrap()
+            .max_claims,
+        None
+    );
+    assert_eq!(f.client.file_claim(&fallback_unit, &f.service_center), 1);
+    assert_eq!(f.client.file_claim(&fallback_unit, &f.service_center), 2);
+    assert_eq!(
+        f.client.try_file_claim(&fallback_unit, &f.service_center),
+        Err(Ok(RegistryError::ClaimLimitReached))
+    );
+}
+
+#[test]
+fn test_batch_max_claims_multisig_governance() {
+    use crate::types::{BrandAction, BrandAdminConfig};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("MULTISIG-CLAIM-LIMIT");
+    let (root, _) = f.build_sample_batch(1);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &root,
+        &12,
+        &f.hash_str("META"),
+        &1,
+        &None,
+        &None,
+    );
+    f.client.configure_brand_admins(
+        &f.brand,
+        &BrandAdminConfig {
+            admins: Vec::from_array(&f.env, [f.brand.clone(), f.bob.clone()]),
+            threshold: 2,
+        },
+    );
+    assert_eq!(
+        f.client
+            .try_set_batch_max_claims(&f.brand, &batch_id, &Some(1)),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+    assert_eq!(
+        f.client.get_batch(&f.brand, &batch_id).unwrap().max_claims,
+        None
+    );
+    let proposal = f.client.propose_brand_action(
+        &f.brand,
+        &f.brand,
+        &BrandAction::SetBatchMaxClaims(batch_id.clone(), Some(2)),
+    );
+    assert_eq!(
+        f.client
+            .try_approve_brand_action(&f.alice, &f.brand, &proposal),
+        Err(Ok(RegistryError::NotAuthorized))
+    );
+    assert!(f.client.approve_brand_action(&f.bob, &f.brand, &proposal));
+    assert_eq!(
+        f.client.get_batch(&f.brand, &batch_id).unwrap().max_claims,
+        Some(2)
+    );
+}
+
+#[test]
+fn test_registry_pause_circuit_breaker() {
+    use crate::events::RegistryPaused;
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    assert!(!f.client.get_config().unwrap().paused);
+
+    let batch_id = f.hash_str("BATCH-PAUSE-MAIN");
+    let (root, units) = f.build_sample_batch(3);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &root,
+        &24,
+        &f.hash_str("META"),
+        &3,
+        &None,
+        &None,
+    );
+    let unit0 = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    let unit1 = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[1].0,
+        &units[1].3,
+        &units[1].1,
+        &f.alice,
+    );
+    let pending_claim = f.client.file_claim(&unit0, &f.service_center);
+    let expiry_before = f.client.get_unit(&unit0).unwrap().warranty_expiry;
+
+    let redeem_code = Bytes::from_slice(&f.env, b"PAUSED-REDEEM-CODE");
+    let redeem_hash = sha256_bytes(&f.env, &redeem_code);
+    let offer_expiry = f.env.ledger().timestamp() + 7200;
+    f.client
+        .create_transfer_offer(&unit0, &redeem_hash, &offer_expiry);
+
+    let safety_batch = f.hash_str("BATCH-PAUSE-SAFETY");
+    let (safety_root, safety_units) = f.build_sample_batch(1);
+    f.client.commit_batch(
+        &f.brand,
+        &safety_batch,
+        &safety_root,
+        &12,
+        &f.hash_str("SAFETY-META"),
+        &1,
+        &None,
+        &None,
+    );
+    let safety_unit = f.client.activate(
+        &f.brand,
+        &safety_batch,
+        &safety_units[0].0,
+        &safety_units[0].3,
+        &safety_units[0].1,
+        &f.alice,
+    );
+
+    f.client.set_paused(&true);
+    assert_eq!(
+        f.env.events().all(),
+        [RegistryPaused {
+            paused: true,
+            admin: f.admin.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert!(f.client.get_config().unwrap().paused);
+
+    let new_brand = Address::generate(&f.env);
+    let new_domain = String::from_str(&f.env, "paused-brand.example");
+    let paused_commit_batch = f.hash_str("BATCH-PAUSED-COMMIT");
+    let paused_commit_meta = f.hash_str("PAUSED-META");
+    let paused_offer_code = Bytes::from_slice(&f.env, b"PAUSED-CREATE-CODE");
+    let paused_offer_hash = sha256_bytes(&f.env, &paused_offer_code);
+    let paused_offer_expiry = f.env.ledger().timestamp() + 7200;
+    let resolve_report = f.hash_str("PAUSED-RESOLVE-REPORT");
+
+    assert_eq!(
+        f.client.try_register_brand(&new_brand, &new_domain),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &paused_commit_batch,
+            &safety_root,
+            &12,
+            &paused_commit_meta,
+            &1,
+            &None,
+            &None,
+        ),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_activate(
+            &f.brand,
+            &batch_id,
+            &units[2].0,
+            &units[2].3,
+            &units[2].1,
+            &f.alice,
+        ),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client
+            .try_create_transfer_offer(&unit1, &paused_offer_hash, &paused_offer_expiry,),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_redeem_transfer(&unit0, &redeem_code, &f.bob),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_file_claim(&unit0, &f.service_center),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_resolve_claim(
+            &unit0,
+            &pending_claim,
+            &ClaimOutcome::Repaired,
+            &resolve_report,
+        ),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+    assert_eq!(
+        f.client.try_extend_warranty(&f.brand, &unit0, &1),
+        Err(Ok(RegistryError::ContractPaused))
+    );
+
+    assert!(f.client.get_brand(&new_brand).is_none());
+    assert!(f.client.get_batch(&f.brand, &paused_commit_batch).is_none());
+    assert!(f.client.get_transfer_offer(&unit1).is_none());
+    assert!(f.client.get_transfer_offer(&unit0).is_some());
+    assert_eq!(f.client.get_unit(&unit0).unwrap().owner, f.alice);
+    assert_eq!(f.client.get_unit(&unit0).unwrap().claims_used, 1);
+    assert_eq!(
+        f.client.get_unit(&unit0).unwrap().warranty_expiry,
+        expiry_before
+    );
+    let inactive_unit = f.client.compute_unit_id(&f.brand, &batch_id, &units[2].0);
+    assert!(f.client.get_unit(&inactive_unit).is_none());
+
+    f.client.bump_unit_ttl(&unit0);
+    f.client.bump_batch_ttl(&f.brand, &batch_id);
+    f.client.freeze_batch(&f.brand, &batch_id);
+    assert!(f.client.get_batch(&f.brand, &batch_id).unwrap().frozen);
+    f.client.unfreeze_batch(&f.brand, &batch_id);
+    assert!(!f.client.get_batch(&f.brand, &batch_id).unwrap().frozen);
+    let flag_reason = f.hash_str("PAUSED-FLAG");
+    f.client.flag_unit(&safety_unit, &flag_reason);
+    assert_eq!(
+        f.client.get_unit(&safety_unit).unwrap().status,
+        UnitStatus::Flagged
+    );
+    let recall_notice = f.hash_str("PAUSED-RECALL");
+    f.client
+        .recall_batch(&f.brand, &safety_batch, &1, &recall_notice);
+    assert!(
+        f.client
+            .get_batch(&f.brand, &safety_batch)
+            .unwrap()
+            .recalled
+    );
+    let new_admin = Address::generate(&f.env);
+    f.client.rotate_admin(&new_admin);
+    assert_eq!(f.client.get_config().unwrap().admin, new_admin);
+
+    f.client.set_paused(&false);
+    assert_eq!(
+        f.env.events().all(),
+        [RegistryPaused {
+            paused: false,
+            admin: new_admin.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert!(!f.client.get_config().unwrap().paused);
+
+    f.client.register_brand(&new_brand, &new_domain);
+    assert!(f.client.get_brand(&new_brand).is_some());
+    f.client.commit_batch(
+        &f.brand,
+        &paused_commit_batch,
+        &safety_root,
+        &12,
+        &paused_commit_meta,
+        &1,
+        &None,
+        &None,
+    );
+    assert!(f.client.get_batch(&f.brand, &paused_commit_batch).is_some());
+    let activated = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[2].0,
+        &units[2].3,
+        &units[2].1,
+        &f.alice,
+    );
+    assert!(f.client.get_unit(&activated).is_some());
+    f.client
+        .create_transfer_offer(&unit1, &paused_offer_hash, &paused_offer_expiry);
+    assert!(f.client.get_transfer_offer(&unit1).is_some());
+    f.client.redeem_transfer(&unit0, &redeem_code, &f.bob);
+    assert_eq!(f.client.get_unit(&unit0).unwrap().owner, f.bob);
+    assert_eq!(f.client.file_claim(&unit0, &f.service_center), 2);
+    f.client.resolve_claim(
+        &unit0,
+        &pending_claim,
+        &ClaimOutcome::Repaired,
+        &resolve_report,
+    );
+    assert_eq!(
+        f.client.get_claim(&unit0, &pending_claim).unwrap().outcome,
+        ClaimOutcome::Repaired
+    );
+    assert_eq!(
+        f.client.extend_warranty(&f.brand, &unit0, &1),
+        expiry_before + SECONDS_PER_MONTH
+    );
+}
+
+#[test]
+fn test_set_paused_requires_registry_admin() {
+    let f = TestFixture::setup();
+    let args: Vec<soroban_sdk::Val> = (true,).into_val(&f.env);
+    for unauthorized in [&f.brand, &f.alice] {
+        f.env.mock_auths(&[MockAuth {
+            address: unauthorized,
+            invoke: &MockAuthInvoke {
+                contract: &f.contract_id,
+                fn_name: "set_paused",
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(f.client.try_set_paused(&true).is_err());
+        assert!(!f.client.get_config().unwrap().paused);
+    }
+    f.env.mock_auths(&[MockAuth {
+        address: &f.admin,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "set_paused",
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+    f.client.set_paused(&true);
+    assert!(f.client.get_config().unwrap().paused);
 }
